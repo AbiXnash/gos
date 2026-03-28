@@ -1,101 +1,132 @@
 package main
 
 import (
+	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/user"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
 	"github.com/AbiXnash/gos/internal/scaffold"
 )
 
-const usageText = `gos - create a Go starter project
+const usageText = `gos - create a production-ready Go starter project
 
 Usage:
   gos init <project-name> [flags]
 
 Flags:
-  -module string   Go module path (default: auto-detected from env/user)
-  -dir string      Output directory (default: current directory)
-  -force           Overwrite an existing project directory
+  -module string      Go module path (default: auto-detected from env/user)
+  -framework string   Server framework: stdlib|gin|echo|fiber (default: stdlib)
+  -dir string         Output directory (default: current directory)
+  -force              Overwrite an existing project directory
 
 Examples:
   gos init api-service
+  gos init api-service -framework gin
   gos init api-service -module github.com/acme/api-service
-  gos init api-service -dir ~/code -force
+  gos init -framework fiber -dir ~/code -force api-service
 `
 
+type envGetter func(string) string
+type userLookup func() (*user.User, error)
+type generator func(scaffold.Config) error
+
+var (
+	generateProject = scaffold.Generate
+	getEnv          = os.Getenv
+	currentUser     = user.Current
+	exitProcess     = os.Exit
+	pathAbs         = filepath.Abs
+)
+
 func main() {
-	if len(os.Args) < 2 {
-		printUsageAndExit(1)
+	exitProcess(run(os.Args[1:], os.Stdout, os.Stderr, generateProject, getEnv, currentUser))
+}
+
+func run(args []string, stdout io.Writer, stderr io.Writer, gen generator, getenv envGetter, currentUser userLookup) int {
+	if len(args) == 0 {
+		printUsage(stderr)
+		return 1
 	}
 
-	switch os.Args[1] {
+	switch args[0] {
 	case "init":
-		handleInit(os.Args[2:])
+		if err := runInit(args[1:], stdout, stderr, gen, getenv, currentUser); err != nil {
+			fmt.Fprintln(stderr, err.Error())
+			if errors.Is(err, flag.ErrHelp) || strings.Contains(err.Error(), "missing <project-name>") {
+				printUsage(stderr)
+			}
+			return 1
+		}
+		return 0
 	case "-h", "--help", "help":
-		printUsageAndExit(0)
+		printUsage(stdout)
+		return 0
 	default:
-		fmt.Fprintf(os.Stderr, "unknown command: %s\n\n", os.Args[1])
-		printUsageAndExit(1)
+		fmt.Fprintf(stderr, "unknown command: %s\n\n", args[0])
+		printUsage(stderr)
+		return 1
 	}
 }
 
-func handleInit(args []string) {
-	ui := newUI()
-
-	fs := flag.NewFlagSet("init", flag.ExitOnError)
-	module := fs.String("module", "", "Go module path")
-	outputDir := fs.String("dir", ".", "output directory")
-	force := fs.Bool("force", false, "overwrite existing project")
-
-	fs.Usage = func() {
-		fmt.Fprint(os.Stderr, usageText)
-	}
-
+func runInit(args []string, stdout io.Writer, _ io.Writer, gen generator, getenv envGetter, currentUser userLookup) error {
 	if len(args) < 1 {
-		fmt.Fprintln(os.Stderr, "missing <project-name>")
-		printUsageAndExit(1)
+		return errors.New("missing <project-name>")
 	}
+
+	flags := flag.NewFlagSet("init", flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+
+	module := flags.String("module", "", "Go module path")
+	framework := flags.String("framework", scaffold.FrameworkStdlib, "Server framework")
+	outputDir := flags.String("dir", ".", "output directory")
+	force := flags.Bool("force", false, "overwrite existing project")
 
 	var projectName string
 	if strings.HasPrefix(args[0], "-") {
-		_ = fs.Parse(args)
-		if fs.NArg() < 1 {
-			fmt.Fprintln(os.Stderr, "missing <project-name>")
-			printUsageAndExit(1)
+		if err := flags.Parse(args); err != nil {
+			return err
 		}
-		projectName = sanitizeProjectName(fs.Arg(0))
-		if fs.NArg() > 1 {
-			fmt.Fprintln(os.Stderr, "too many arguments")
-			printUsageAndExit(1)
+		if flags.NArg() < 1 {
+			return errors.New("missing <project-name>")
 		}
+		if flags.NArg() > 1 {
+			return errors.New("too many arguments")
+		}
+		projectName = sanitizeProjectName(flags.Arg(0))
 	} else {
 		projectName = sanitizeProjectName(args[0])
-		_ = fs.Parse(args[1:])
-		if fs.NArg() > 0 {
-			fmt.Fprintln(os.Stderr, "too many arguments")
-			printUsageAndExit(1)
+		if err := flags.Parse(args[1:]); err != nil {
+			return err
+		}
+		if flags.NArg() > 0 {
+			return errors.New("too many arguments")
 		}
 	}
 
 	if projectName == "" {
-		fmt.Fprintln(os.Stderr, "invalid project name")
-		os.Exit(1)
+		return errors.New("invalid project name")
+	}
+
+	resolvedFramework, err := scaffold.NormalizeFramework(*framework)
+	if err != nil {
+		return fmt.Errorf("invalid -framework value: %w", err)
 	}
 
 	resolvedModule := strings.TrimSpace(*module)
 	if resolvedModule == "" {
-		resolvedModule = defaultModulePath(projectName)
+		resolvedModule = defaultModulePath(projectName, getenv, currentUser)
 	}
 
-	baseDir, err := filepath.Abs(*outputDir)
+	baseDir, err := pathAbs(*outputDir)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "failed to resolve output directory: %v\n", err)
-		os.Exit(1)
+		return fmt.Errorf("failed to resolve output directory: %w", err)
 	}
 
 	targetDir := filepath.Join(baseDir, projectName)
@@ -103,60 +134,59 @@ func handleInit(args []string) {
 		ProjectName: projectName,
 		ModulePath:  resolvedModule,
 		TargetDir:   targetDir,
+		Framework:   resolvedFramework,
 		Force:       *force,
 	}
 
+	ui := newUI(stdout, getenv)
 	ui.Header("gos")
 	ui.Info("Project", projectName)
 	ui.Info("Module", resolvedModule)
+	ui.Info("Framework", resolvedFramework)
 	ui.Info("Target", targetDir)
 
-	if err := runWithSpinner("Scaffolding project", func() error {
-		return scaffold.Generate(cfg)
+	if err := runWithSpinner(stdout, "Scaffolding project", ui.animate, func() error {
+		return gen(cfg)
 	}); err != nil {
-		fmt.Fprintf(os.Stderr, "generation failed: %v\n", err)
-		os.Exit(1)
+		return fmt.Errorf("generation failed: %w", err)
 	}
 
 	ui.Success("Created", targetDir)
-	fmt.Println("Next steps:")
-	fmt.Printf("  cd %s\n", targetDir)
-	fmt.Println("  go run ./cmd/server")
+	fmt.Fprintln(stdout, "Next steps:")
+	fmt.Fprintf(stdout, "  cd %s\n", targetDir)
+	fmt.Fprintln(stdout, "  go run ./cmd/server")
+
+	return nil
+}
+
+func defaultModulePath(projectName string, getenv envGetter, currentUser userLookup) string {
+	base := strings.TrimSpace(getenv("GOS_MODULE_BASE"))
+	if base != "" {
+		return strings.TrimSuffix(base, "/") + "/" + projectName
+	}
+
+	ghUser := sanitizeModuleSegment(getenv("GITHUB_USER"))
+	if ghUser != "" {
+		return "github.com/" + ghUser + "/" + projectName
+	}
+
+	if currentUser != nil {
+		u, err := currentUser()
+		if err == nil && u != nil {
+			username := sanitizeModuleSegment(lastPathPart(u.Username))
+			if username != "" {
+				return "github.com/" + username + "/" + projectName
+			}
+		}
+	}
+
+	return "github.com/your-org/" + projectName
 }
 
 func sanitizeProjectName(name string) string {
 	name = strings.TrimSpace(strings.ToLower(name))
 	name = strings.ReplaceAll(name, " ", "-")
 	return strings.Trim(name, "-_")
-}
-
-func defaultModulePath(projectName string) string {
-	base := strings.TrimSpace(os.Getenv("GOS_MODULE_BASE"))
-	if base != "" {
-		return strings.TrimSuffix(base, "/") + "/" + projectName
-	}
-
-	ghUser := sanitizeModuleSegment(os.Getenv("GITHUB_USER"))
-	if ghUser != "" {
-		return "github.com/" + ghUser + "/" + projectName
-	}
-
-	currentUser, err := user.Current()
-	if err == nil {
-		username := currentUser.Username
-		if idx := strings.LastIndex(username, "\\"); idx >= 0 {
-			username = username[idx+1:]
-		}
-		if idx := strings.LastIndex(username, "/"); idx >= 0 {
-			username = username[idx+1:]
-		}
-		username = sanitizeModuleSegment(username)
-		if username != "" {
-			return "github.com/" + username + "/" + projectName
-		}
-	}
-
-	return "github.com/your-org/" + projectName
 }
 
 func sanitizeModuleSegment(value string) string {
@@ -184,27 +214,40 @@ func sanitizeModuleSegment(value string) string {
 	return strings.Trim(b.String(), "-_.")
 }
 
-type ui struct {
-	colors bool
+func lastPathPart(value string) string {
+	if idx := strings.LastIndex(value, "\\"); idx >= 0 {
+		value = value[idx+1:]
+	}
+	if idx := strings.LastIndex(value, "/"); idx >= 0 {
+		value = value[idx+1:]
+	}
+	return value
 }
 
-func newUI() ui {
-	term := strings.TrimSpace(os.Getenv("TERM"))
-	return ui{
-		colors: os.Getenv("NO_COLOR") == "" && term != "" && term != "dumb",
-	}
+type ui struct {
+	out     io.Writer
+	colors  bool
+	animate bool
+}
+
+func newUI(out io.Writer, getenv envGetter) ui {
+	term := strings.TrimSpace(getenv("TERM"))
+	noColor := getenv("NO_COLOR") != ""
+	noAnim := getenv("GOS_NO_ANIMATION") != ""
+	colors := !noColor && term != "" && term != "dumb"
+	return ui{out: out, colors: colors, animate: !noAnim}
 }
 
 func (u ui) Header(name string) {
-	fmt.Printf("\n%s\n", u.style("1;36", "== "+name+" =="))
+	fmt.Fprintf(u.out, "\n%s\n", u.style("1;36", "== "+name+" =="))
 }
 
 func (u ui) Info(label, value string) {
-	fmt.Printf("%s %s\n", u.style("2;37", label+":"), value)
+	fmt.Fprintf(u.out, "%s %s\n", u.style("2;37", label+":"), value)
 }
 
 func (u ui) Success(label, value string) {
-	fmt.Printf("%s %s\n", u.style("1;32", label+":"), value)
+	fmt.Fprintf(u.out, "%s %s\n", u.style("1;32", label+":"), value)
 }
 
 func (u ui) style(code, text string) string {
@@ -214,13 +257,21 @@ func (u ui) style(code, text string) string {
 	return "\x1b[" + code + "m" + text + "\x1b[0m"
 }
 
-func runWithSpinner(message string, fn func() error) error {
+func runWithSpinner(out io.Writer, message string, animate bool, fn func() error) error {
+	if !animate {
+		if err := fn(); err != nil {
+			return err
+		}
+		fmt.Fprintf(out, "%s ... done\n", message)
+		return nil
+	}
+
 	done := make(chan error, 1)
 	go func() {
 		done <- fn()
 	}()
 
-	frames := []string{"|", "/", "-", `\`}
+	frames := []string{"|", "/", "-", `\\`}
 	ticker := time.NewTicker(90 * time.Millisecond)
 	defer ticker.Stop()
 
@@ -228,16 +279,31 @@ func runWithSpinner(message string, fn func() error) error {
 	for {
 		select {
 		case err := <-done:
-			fmt.Printf("\r%s ... done\n", message)
-			return err
+			if err != nil {
+				fmt.Fprint(out, "\r")
+				return err
+			}
+			fmt.Fprintf(out, "\r%s ... done\n", message)
+			return nil
 		case <-ticker.C:
-			fmt.Printf("\r[%s] %s", frames[i%len(frames)], message)
+			fmt.Fprintf(out, "\r[%s] %s", frames[i%len(frames)], message)
 			i++
 		}
 	}
 }
 
-func printUsageAndExit(code int) {
-	fmt.Fprint(os.Stderr, usageText)
-	os.Exit(code)
+func printUsage(out io.Writer) {
+	fmt.Fprint(out, usageText)
+	fmt.Fprintf(out, "Supported frameworks: %s\n", strings.Join(scaffold.SupportedFrameworks(), ", "))
+}
+
+func sortedKeys[K comparable, V any](m map[K]V) []K {
+	keys := make([]K, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		return fmt.Sprint(keys[i]) < fmt.Sprint(keys[j])
+	})
+	return keys
 }

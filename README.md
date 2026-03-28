@@ -5,7 +5,8 @@
 It generates a clean project layout with:
 - configurable module path
 - dynamic default module path detection
-- HTTP server with `/` and `/health`
+- multiple frameworks: `stdlib`, `gin`, `echo`, `fiber`
+- production logger scaffold (based on `../event-manager/utils/logger.go`)
 - graceful shutdown
 - `.env.example`, `.gitignore`, `Makefile`
 
@@ -24,7 +25,7 @@ go build -o ./bin/gos ./cmd/gos
 ## Usage
 
 ```bash
-gos init <project-name> [-module <module-path>] [-dir <output-dir>] [-force]
+gos init <project-name> [-framework <stdlib|gin|echo|fiber>] [-module <module-path>] [-dir <output-dir>] [-force]
 ```
 
 Examples:
@@ -32,6 +33,9 @@ Examples:
 ```bash
 gos init api-service
 gos init api-service -module github.com/acme/api-service
+gos init api-service -framework gin
+gos init api-service -framework echo
+gos init api-service -framework fiber
 gos init api-service -dir ~/code
 gos init api-service -dir ~/code -force
 gos init -dir ~/code -force api-service
@@ -62,4 +66,10 @@ Default module detection order:
 ```bash
 go test ./...
 go run ./cmd/gos init demo-service -dir /tmp -force
+```
+
+## Coverage
+
+```bash
+GOCACHE=/tmp/gocache go test ./... -cover
 ```

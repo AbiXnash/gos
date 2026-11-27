@@ -6,7 +6,7 @@ It generates a clean project layout with:
 - configurable module path
 - dynamic default module path detection
 - multiple frameworks: `stdlib`, `gin`, `echo`, `fiber`
-- production logger scaffold (based on `../event-manager/utils/logger.go`)
+- a zap logger in `utils/logger.go` (the one from [event-manager](https://github.com/AbiXnash/event-manager))
 - graceful shutdown
 - `.env.example`, `.gitignore`, `Makefile`
 
@@ -45,7 +45,7 @@ Default module detection order:
 - `-module` flag
 - `GOS_MODULE_BASE` (for example `github.com/acme`)
 - `GITHUB_USER` (for example `abx` => `github.com/abx/<project>`)
-- current OS username
+- current OS username (`github.com/<user>/<project>`)
 - fallback `github.com/your-org/<project>`
 
 ## Generated Structure
@@ -53,7 +53,8 @@ Default module detection order:
 ```text
 <project-name>/
   cmd/server/main.go
-  internal/server/handler.go
+  internal/server/router.go
+  utils/logger.go
   .env.example
   .gitignore
   Makefile
